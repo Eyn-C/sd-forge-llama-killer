@@ -40,8 +40,6 @@ Restart Forge Neo. You should see:
 [sd-forge-ollama-guard] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
-Requirements: a local Ollama service, `psutil` (already present in most Forge Neo venvs), Python stdlib. No Forge core files are modified, no `config.json` is written, no settings UI is added.
-
 ## Configuration
 
 | Item | Default | Note |
