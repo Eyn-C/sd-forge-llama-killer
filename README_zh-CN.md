@@ -40,8 +40,6 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 [sd-forge-ollama-guard] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
-依赖：本机 Ollama 服务、`psutil`（Forge Neo 的 venv 一般已自带）、Python 标准库。不修改 Forge 任何主程序文件，不写 `config.json`，不添加设置界面。
-
 ## 配置
 
 | 项 | 默认 | 说明 |
