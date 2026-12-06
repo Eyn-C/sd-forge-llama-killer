@@ -15,9 +15,13 @@ TAG = "[sd-forge-ollama-guard]"
 
 L1_BUDGET = 2.5
 L1_QUIET = 0.8
-KILL_WAIT = 2.0
+LLAMA_L1_QUIET = 12.0  # large-model graceful exit measured ~8-9s; keep margin
+KILL_WAIT = 4.0
 CONFIRM = 2.0
 ROUNDS = 2
+
+# Loopback must never go through HTTP(S)_PROXY / ALL_PROXY.
+_OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _host():
@@ -27,23 +31,23 @@ def _host():
     return h.rstrip("/")
 
 
-def _get(path, timeout):
-    req = urllib.request.Request(_host() + path, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+def _get(url, timeout):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with _OP.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def _post(path, payload, timeout):
+def _post(url, payload, timeout):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        _host() + path, data=data,
+        url, data=data,
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OP.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
 def _ps(timeout=0.3):
-    return _get("/api/ps", timeout).get("models") or []
+    return _get(_host() + "/api/ps", timeout).get("models") or []
 
 
 def _runners():
@@ -109,6 +113,107 @@ def _kill(p):
         return "error(pid=%d,%r)" % (pid, e)
 
 
+# ---------------- llama.cpp branch ----------------
+
+def _argval(cmd, *keys):
+    for k in keys:
+        if k in cmd:
+            j = cmd.index(k)
+            if j + 1 < len(cmd):
+                return cmd[j + 1]
+    return None
+
+
+def _llama_procs():
+    """Classify llama.cpp servers by process tree: router / instance / standalone."""
+    if psutil is None:
+        return []
+    rows = []
+    for p in psutil.process_iter(["pid", "name", "cmdline", "ppid", "exe"]):
+        try:
+            rows.append((p, p.info))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    ollama = set()
+    for _, i in rows:
+        try:
+            if (i["name"] or "").lower() == "ollama.exe" and "serve" in " ".join(i["cmdline"] or []).lower():
+                ollama.add(i["pid"])
+        except Exception:
+            continue
+
+    servers = []
+    for p, i in rows:
+        try:
+            name = (i["name"] or "").lower()
+            cmd = i["cmdline"] or []
+            c = " ".join(cmd).lower()
+            if not name.startswith("llama") or name.startswith("conhost"):
+                continue
+            if i["ppid"] in ollama or "ollama" in (i["exe"] or "").lower():
+                continue  # Ollama runners belong to the Ollama branch
+            if "serve" not in c and "--model" not in c and "--port" not in c:
+                continue
+            servers.append({"p": p, "pid": i["pid"], "ppid": i["ppid"], "cmd": cmd,
+                            "port": _argval(cmd, "--port") or "9931"})
+        except Exception:
+            continue
+
+    routers = set()
+    for s in servers:
+        c = " ".join(s["cmd"]).lower()
+        has_model = ("--model" in c or "-m" in s["cmd"] or "-hf" in s["cmd"] or "--hf-repo" in c)
+        if "--models-dir" in c or "--models-preset" in c or not has_model:
+            routers.add(s["pid"])
+    for s in servers:
+        if s["pid"] in routers:
+            s["kind"] = "router"
+        elif s["ppid"] in routers:
+            s["kind"] = "instance"
+        else:
+            s["kind"] = "standalone"
+    return servers
+
+
+def _router_loaded(base, timeout=1.0):
+    """[(model_id, instance_port_or_None)] for loaded/loading models."""
+    out = []
+    for m in _get(base + "/models", timeout).get("data") or []:
+        st = m.get("status") or {}
+        if st.get("value") in ("loaded", "loading"):
+            out.append((str(m.get("id") or ""), _argval(st.get("args") or [], "--port")))
+    return out
+
+
+def _standalone_state(base):
+    """'loaded' / 'loading' / 'sleeping' / 'gone' for a single-model server."""
+    try:
+        props = _get(base + "/props", 0.5)
+    except urllib.error.HTTPError:
+        props = {}
+    except Exception:
+        return "gone"
+    if props.get("sleeping") or props.get("is_sleeping"):
+        return "sleeping"
+    try:
+        _get(base + "/health", 0.5)
+        return "loaded"
+    except urllib.error.HTTPError as e:
+        return "loading" if e.code == 503 else "gone"
+    except Exception:
+        return "gone"
+
+
+def _child_busy(port):
+    """True if the model instance is actively processing a request."""
+    try:
+        slots = _get("http://127.0.0.1:%s/slots" % port, 0.4)
+        return any(bool(s.get("is_processing")) for s in slots)
+    except Exception:
+        return False
+
+
 class Script(scripts.Script):
     def __init__(self):
         super().__init__()
@@ -135,7 +240,7 @@ class Script(scripts.Script):
             time.sleep(0.2)
         return False
 
-    def before_process(self, p, *args):
+    def _ollama_guard(self):
         t0 = time.monotonic()
         try:
             models = _ps()
@@ -164,7 +269,7 @@ class Script(scripts.Script):
             if left <= 0:
                 break
             try:
-                _post("/api/generate", {"model": n, "keep_alive": 0, "stream": False}, min(1.5, left))
+                _post(_host() + "/api/generate", {"model": n, "keep_alive": 0, "stream": False}, min(1.5, left))
             except Exception:
                 pass
 
@@ -188,3 +293,108 @@ class Script(scripts.Script):
 
         print(TAG + " WARNING: ollama still resident after %d rounds, proceed anyway (fail-open, %.0fms)" % (
             ROUNDS, (time.monotonic() - t0) * 1000))
+
+    def _llama_guard(self):
+        t0 = time.monotonic()
+        procs = _llama_procs()
+        if not procs:
+            return
+        routers = [s for s in procs if s["kind"] == "router"]
+        stands = [s for s in procs if s["kind"] == "standalone"]
+
+        targets = []   # (base_url, model_id, instance_port)
+        for r in routers:
+            base = "http://127.0.0.1:%s" % r["port"]
+            try:
+                for mid, port in _router_loaded(base):
+                    targets.append((base, mid, port))
+            except Exception as e:
+                print(TAG + " llama: /models failed (non-fatal): %r" % (e,))
+        for s in stands:
+            base = "http://127.0.0.1:%s" % s["port"]
+            state = _standalone_state(base)
+            if state in ("loaded", "loading"):
+                targets.append((base, None, s["port"]))
+
+        if not targets:
+            print(TAG + " llama: no loaded models, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
+            return
+
+        desc = ", ".join(mid or ("standalone:" + port) for _, mid, port in targets)
+        print(TAG + " llama: found %d: %s -> L1" % (len(targets), desc))
+
+        # L1: router official unload. Standalone servers have no unload API -> L2 only.
+        budget_end = time.monotonic() + L1_BUDGET
+        for base, mid, port in targets:
+            if mid is None:
+                continue
+            left = budget_end - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                resp = _post(base + "/models/unload", {"model": mid}, min(1.5, left))
+                print(TAG + " llama: L1 unload %s -> %s" % (mid, json.dumps(resp)[:120]))
+            except Exception as e:
+                print(TAG + " llama: L1 unload %s failed: %r" % (mid, e))
+
+        def _left():
+            out = []
+            for base, mid, port in targets:
+                try:
+                    if mid is None:
+                        if _standalone_state(base) in ("loaded", "loading"):
+                            out.append((base, mid, port))
+                    else:
+                        cur = dict(_router_loaded(base))
+                        if mid in cur:
+                            out.append((base, mid, cur[mid] or port))
+                except Exception:
+                    pass
+            return out
+
+        end = time.monotonic() + LLAMA_L1_QUIET
+        remaining = targets
+        active = False
+        while time.monotonic() < end:
+            remaining = _left()
+            if not remaining:
+                print(TAG + " llama: L1 unloaded, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
+                return
+            if any(_child_busy(port) for _, _, port in remaining if port):
+                active = True
+                break
+            time.sleep(0.2)
+
+        print(TAG + " llama: L1 %s -> escalating to L2" % (
+            "failed (active inference)" if active else "timeout (unload not applied)"))
+
+        for rnd in range(1, ROUNDS + 1):
+            remaining = _left() or remaining
+            if not remaining:
+                print(TAG + " llama: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
+                return
+            procs = _llama_procs()
+            by_port = {s["port"]: s for s in procs if s["kind"] in ("instance", "standalone")}
+            results = []
+            for base, mid, port in remaining:
+                s = by_port.get(port)
+                if s is None:
+                    results.append("no-process(port=%s)" % port)
+                    continue
+                results.append(_kill(s["p"]))
+            print(TAG + " llama: L2 round %d: %s" % (rnd, ", ".join(results)))
+            end = time.monotonic() + CONFIRM
+            while time.monotonic() < end:
+                remaining = _left()
+                if not remaining:
+                    print(TAG + " llama: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
+                    return
+                time.sleep(0.2)
+            print(TAG + " llama: L2 round %d: still loaded (client may have retried)" % rnd)
+
+        print(TAG + " WARNING: llama.cpp still resident after %d rounds, proceed anyway (fail-open, %.0fms)" % (
+            ROUNDS, (time.monotonic() - t0) * 1000))
+
+    def before_process(self, p, *args):
+        self._ollama_guard()
+        self._llama_guard()
