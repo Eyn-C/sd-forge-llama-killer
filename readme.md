@@ -96,9 +96,6 @@ llama.cpp branch (lines carry a `llama:` marker):
 
 - An in-progress Ollama or llama.cpp chat is interrupted when L2 fires. That is the intended trade-off for reclaiming VRAM.
 - After a kill, a chat client with auto-retry may reload the model; the extension handles one more round.
-- Idle unload of a large llama.cpp model is not instant: measured ~7–10 s for a 35B Q4_K_M model with a 64K f16 KV cache on an RTX A5000. That is the cost of freeing 20+ GB of VRAM gracefully, without killing anything.
-- llama.cpp servers are only found when they listen on loopback and expose the standard HTTP API (`/models`, `/props`, `/health`, `/slots`). A server bound to another interface or sitting behind auth is invisible to this extension.
-- Tested on Windows 11 / RTX A5000 24GB: Ollama (runner: `llama-server.exe`, Forge Neo 2.33); llama.cpp build 12970 via Hugging Face LlamaApp 0.16 in router mode (idle official unload, active-inference L2 kill and VRAM release all verified). Standalone single-model servers and other platforms use the same process-tree detection but have not been individually verified.
 
 ## License
 
