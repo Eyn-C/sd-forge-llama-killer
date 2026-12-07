@@ -11,7 +11,7 @@ try:
 except ImportError:
     psutil = None
 
-TAG = "[sd-forge-ollama-guard]"
+TAG = "[sd-forge-llama-killer]"
 
 L1_BUDGET = 2.5
 L1_QUIET = 0.8
@@ -220,7 +220,7 @@ class Script(scripts.Script):
         print(TAG + " loaded (host=%s, psutil=%s)" % (_host(), "yes" if psutil else "NO"))
 
     def title(self):
-        return "SD Forge Ollama Guard"
+        return "SD Forge Llama Killer"
 
     def show(self, is_img2img):
         return scripts.AlwaysVisible

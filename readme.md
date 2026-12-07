@@ -1,9 +1,9 @@
-# SD Forge Ollama Guard
+# SD Forge Llama Killer
 
-> An extension for **SD WebUI Forge Neo** — this is *not* an Ollama plugin.
+> An extension for **SD WebUI Forge Neo** — not a plugin for Ollama or llama.cpp, and nothing to configure inside them.
 > 中文说明：[README_zh-CN.md](README_zh-CN.md)
 
-Frees the VRAM and system RAM held by Ollama **and llama.cpp** (`llama-server`, Hugging Face LlamaApp) **before** every Forge Neo generation, so they never fight over the GPU.
+Frees the VRAM and system RAM held by Ollama (including the `llama-server.exe` runners it spawns) **and** by standalone llama.cpp servers (`llama-server`, Hugging Face LlamaApp) **before** every Forge Neo generation, so they never fight over the GPU.
 
 ## The problem
 
@@ -15,7 +15,7 @@ This extension hooks Forge's inference entry point (`before_process`), so cleanu
 
 1. `GET /api/ps`. No loaded model → proceed immediately (tens of milliseconds).
 2. Loaded model → send the official unload request (`keep_alive: 0`). An idle model is released instantly.
-3. If the model is **actively generating**, Ollama only queues the unload instead of applying it → terminate the Ollama GPU runner. The in-flight generation is cancelled and VRAM is returned immediately. Runners are located by process tree, never by a hardcoded exe name or PID.
+3. If the model is **actively generating**, Ollama only queues the unload instead of applying it → terminate the Ollama GPU runner (the `llama-server.exe` process Ollama spawns per model). The in-flight generation is cancelled and VRAM is returned immediately. Runners are located by process tree, never by a hardcoded exe name or PID.
 4. Re-check `/api/ps` until the list is empty, then let Forge load. Up to two rounds, to catch chat clients that auto-retry and reload the model.
 
 Only the runner is terminated. **`ollama.exe serve` and the tray app are left running**: the service, port 11434 and `ollama ps` stay available. The next chat simply reloads the model (one cold start).
@@ -37,26 +37,34 @@ Only the runner is terminated. **`ollama.exe serve` and the tray app are left ru
 
 **Standalone servers** have no unload API: if loaded or loading (not sleeping), the server process itself is terminated. The service stops and must be restarted manually — the deliberate trade-off for reclaiming VRAM.
 
+Both branches run on every generation, Ollama first, then llama.cpp; each is independent and either one finding nothing costs only a few milliseconds.
+
 All loopback HTTP bypasses `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`: a proxy set without `NO_PROXY` would otherwise make every local probe time out.
 
 Every failure path is fail-open: it logs a warning and never blocks generation. Models are not pre-warmed back afterwards.
 
 ## Install
 
-Drop the `sd-forge-ollama-guard` directory into Forge Neo's `extensions` folder:
+Drop the `sd-forge-llama-killer` directory into Forge Neo's `extensions` folder:
 
 ```
-<Forge Neo>/extensions/sd-forge-ollama-guard/
+<Forge Neo>/extensions/sd-forge-llama-killer/
 ├── readme.md
 ├── README_zh-CN.md          (Chinese translation)
 └── scripts/
-    └── ollama_guard.py
+    └── llama_killer.py
+```
+
+Or clone it straight in:
+
+```
+git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
 ```
 
 Restart Forge Neo. You should see:
 
 ```
-[sd-forge-ollama-guard] loaded (host=http://127.0.0.1:11434, psutil=yes)
+[sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
 ## Configuration
@@ -65,9 +73,9 @@ Restart Forge Neo. You should see:
 |---|---|---|
 | `OLLAMA_HOST` | `127.0.0.1:11434` | Ollama base URL; `http://` prefix optional |
 | llama.cpp servers | auto-detected | ports parsed from process command lines; nothing to configure |
-| Disable | — | remove or rename the `extensions/sd-forge-ollama-guard` directory |
+| Disable | — | remove or rename the `extensions/sd-forge-llama-killer` directory |
 
-Console lines, all prefixed `[sd-forge-ollama-guard]`.
+Console lines, all prefixed `[sd-forge-llama-killer]`.
 
 Ollama branch:
 
@@ -89,6 +97,7 @@ llama.cpp branch (lines carry a `llama:` marker):
 - An in-progress Ollama or llama.cpp chat is interrupted when L2 fires. That is the intended trade-off for reclaiming VRAM.
 - After a kill, a chat client with auto-retry may reload the model; the extension handles one more round.
 - Idle unload of a large llama.cpp model is not instant: measured ~7–10 s for a 35B Q4_K_M model with a 64K f16 KV cache on an RTX A5000. That is the cost of freeing 20+ GB of VRAM gracefully, without killing anything.
+- llama.cpp servers are only found when they listen on loopback and expose the standard HTTP API (`/models`, `/props`, `/health`, `/slots`). A server bound to another interface or sitting behind auth is invisible to this extension.
 - Tested on Windows 11 / RTX A5000 24GB: Ollama (runner: `llama-server.exe`, Forge Neo 2.33); llama.cpp build 12970 via Hugging Face LlamaApp 0.16 in router mode (idle official unload, active-inference L2 kill and VRAM release all verified). Standalone single-model servers and other platforms use the same process-tree detection but have not been individually verified.
 
 ## License

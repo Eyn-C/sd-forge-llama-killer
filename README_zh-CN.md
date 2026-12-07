@@ -1,9 +1,9 @@
 > 英文主文档：[readme.md](readme.md) ｜ 本文件为中文版说明
-> 这是 **SD WebUI Forge Neo** 的扩展，不是 Ollama 的插件。
+> 这是 **SD WebUI Forge Neo** 的扩展，不是 Ollama 或 llama.cpp 的插件，也不需要在那两边做任何配置。
 
-# SD Forge Ollama Guard
+# SD Forge Llama Killer
 
-每次在 Forge Neo 里点生成之前，自动把 Ollama **和 llama.cpp**（`llama-server`、Hugging Face LlamaApp）占用的显存和系统内存腾出来，避免互相抢资源。
+每次在 Forge Neo 里点生成之前，自动把 Ollama（包括它自己拉起的 `llama-server.exe` runner）**和**独立运行的 llama.cpp 服务（`llama-server`、Hugging Face LlamaApp）占用的显存和系统内存腾出来，避免互相抢资源。
 
 ## 解决什么问题
 
@@ -15,7 +15,7 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 
 1. 查 `GET /api/ps`；没有已加载模型就直接放行（通常几十毫秒）。
 2. 有模型 → 先发官方卸载请求（`keep_alive: 0`），空闲模型会立即卸载。
-3. 如果模型**正在推理**，卸载请求只会排队、不会立即生效 → 终止 Ollama 的 GPU runner 进程，活跃生成当场中断，显存立刻归还。runner 按进程树定位，不写死进程名或 PID。
+3. 如果模型**正在推理**，卸载请求只会排队、不会立即生效 → 终止 Ollama 的 GPU runner（即 Ollama 为每个模型拉起的 `llama-server.exe` 进程），活跃生成当场中断，显存立刻归还。runner 按进程树定位，不写死进程名或 PID。
 4. 复查 `/api/ps` 确认清空后才放行 Forge；最多两轮，防止聊天客户端自动重试把模型重新拉回来。
 
 只终止 runner，**不结束 `ollama.exe serve` 和托盘程序**：Ollama 服务、11434 端口、`ollama ps` 都保持可用，下次聊天自动重新加载模型（代价是一次冷启动）。
@@ -31,11 +31,13 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 **路由模式（LlamaApp）：**
 
 1. 查路由的 `GET /models`，只把 `loaded` / `loading` 的模型当目标。`sleeping` 视为已释放——llama.cpp 的空闲休眠本来就会卸载模型和 KV 缓存（依据上游文档）——`unloaded` 忽略。
-2. **L1**：对每个目标发 `POST /models/unload` 官方卸载。注意路由在模型忙碌时也会接受请求，所以"接受"不等于"卸载成功"。
+2. **L1**：对每个目标发 `POST /models/unload` 官方卸载。注意路由在模型忙碌时也会接受请求，所以“接受”不等于“卸载成功”。
 3. 最长复查 12 秒。等待期间用实例的 `GET /slots` 区分**正在推理**（`is_processing`）和**卸载收尾中**：正在推理 → 立即升级 L2；空闲但仍 loaded → 继续等，因为大模型加大 KV 缓存优雅退出实测要 8~10 秒。
 4. **L2**：只终止**实例子进程**（先给 4 秒优雅退出，超时再强杀）。路由和 LlamaApp GUI 保持运行，下次聊天自动重新加载模型。最多两轮，防客户端自动重试。
 
 **独立服务**没有卸载 API：处于 loaded / loading（非 sleeping）时直接终止服务进程本身。服务会停止、需要手动重启——这是腾显存的预期代价。
+
+两个分支每次生成都会跑，先 Ollama 后 llama.cpp；互不影响，任何一边没东西可清理也只花几毫秒。
 
 所有回环 HTTP 都绕过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`：设了代理又没有 `NO_PROXY` 时，本机探测会全部超时。
 
@@ -43,20 +45,26 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 
 ## 安装
 
-把整个 `sd-forge-ollama-guard` 目录放进 Forge Neo 的 `extensions` 下：
+把整个 `sd-forge-llama-killer` 目录放进 Forge Neo 的 `extensions` 下：
 
 ```
-<Forge Neo>/extensions/sd-forge-ollama-guard/
+<Forge Neo>/extensions/sd-forge-llama-killer/
 ├── readme.md              （英文主文档）
 ├── README_zh-CN.md        （本文件）
 └── scripts/
-    └── ollama_guard.py
+    └── llama_killer.py
+```
+
+也可以直接克隆进 `extensions`：
+
+```
+git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
 ```
 
 重启 Forge Neo，控制台出现下面这行即加载成功：
 
 ```
-[sd-forge-ollama-guard] loaded (host=http://127.0.0.1:11434, psutil=yes)
+[sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
 ## 配置
@@ -65,9 +73,9 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 |---|---|---|
 | `OLLAMA_HOST` | `127.0.0.1:11434` | Ollama 服务地址，可带 `http://` |
 | llama.cpp 服务 | 自动探测 | 端口从进程命令行解析，无需配置 |
-| 禁用 | — | 删除或移走 `extensions/sd-forge-ollama-guard` 目录 |
+| 禁用 | — | 删除或移走 `extensions/sd-forge-llama-killer` 目录 |
 
-日志前缀 `[sd-forge-ollama-guard]`。
+日志前缀 `[sd-forge-llama-killer]`。
 
 Ollama 分支常见几行：
 
@@ -89,6 +97,7 @@ llama.cpp 分支（带 `llama:` 标识）：
 - 走到 L2 时，正在进行的 Ollama 或 llama.cpp 对话会被中断，这是腾显存的预期代价。
 - 进程被终止后，若聊天客户端配置了自动重试，可能重新加载模型；扩展会再处理一轮。
 - 大模型的空闲卸载不是瞬时的：RTX A5000 上 35B Q4_K_M 加 64K f16 KV 缓存实测约 7~10 秒。这是不杀进程、优雅释放 20 多 GB 显存的固有成本。
+- llama.cpp 服务只在监听回环、且开放标准 HTTP 接口（`/models`、`/props`、`/health`、`/slots`）时才能被找到。绑在别的网卡上、或加了鉴权的服务，这个扩展看不到。
 - 实测环境：Windows 11 / RTX A5000 24GB：Ollama（runner 为 `llama-server.exe`，Forge Neo 2.33）；llama.cpp build 12970 经 Hugging Face LlamaApp 0.16 路由模式（空闲官方卸载、活跃推理 L2 击杀、显存释放均已验证）。独立单模型服务与其他平台沿用同一套进程树探测，未逐一实测。
 
 ## 许可
