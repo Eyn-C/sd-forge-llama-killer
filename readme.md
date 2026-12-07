@@ -3,7 +3,7 @@
 > An extension for **SD WebUI Forge Neo** — not a plugin for Ollama or llama.cpp, and nothing to configure inside them.
 > 中文说明：[README_zh-CN.md](README_zh-CN.md)
 
-Frees the VRAM and system RAM held by Ollama (including the `llama-server.exe` runners it spawns) **and** by standalone llama.cpp servers (`llama-server`, Hugging Face LlamaApp) **before** every Forge Neo generation, so they never fight over the GPU.
+Automatically Frees up the VRAM and system RAM held by Ollama (including the `llama-server.exe` runners it spawns) **and** by standalone llama.cpp servers (`llama-server`, Hugging Face LlamaApp) **before** every Forge Neo generation, so they never fight over the GPU.
 
 ## The problem
 
