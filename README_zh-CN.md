@@ -96,9 +96,6 @@ llama.cpp 分支（带 `llama:` 标识）：
 
 - 走到 L2 时，正在进行的 Ollama 或 llama.cpp 对话会被中断，这是腾显存的预期代价。
 - 进程被终止后，若聊天客户端配置了自动重试，可能重新加载模型；扩展会再处理一轮。
-- 大模型的空闲卸载不是瞬时的：RTX A5000 上 35B Q4_K_M 加 64K f16 KV 缓存实测约 7~10 秒。这是不杀进程、优雅释放 20 多 GB 显存的固有成本。
-- llama.cpp 服务只在监听回环、且开放标准 HTTP 接口（`/models`、`/props`、`/health`、`/slots`）时才能被找到。绑在别的网卡上、或加了鉴权的服务，这个扩展看不到。
-- 实测环境：Windows 11 / RTX A5000 24GB：Ollama（runner 为 `llama-server.exe`，Forge Neo 2.33）；llama.cpp build 12970 经 Hugging Face LlamaApp 0.16 路由模式（空闲官方卸载、活跃推理 L2 击杀、显存释放均已验证）。独立单模型服务与其他平台沿用同一套进程树探测，未逐一实测。
 
 ## 许可
 
