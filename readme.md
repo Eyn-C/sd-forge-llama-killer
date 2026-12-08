@@ -51,6 +51,9 @@ Drop the `sd-forge-llama-killer` directory into Forge Neo's `extensions` folder:
 <Forge Neo>/extensions/sd-forge-llama-killer/
 ├── readme.md
 ├── README_zh-CN.md          (Chinese translation)
+├── style.css
+├── javascript/
+│   └── llama_unload_button.js
 └── scripts/
     └── llama_killer.py
 ```
@@ -66,6 +69,12 @@ Restart Forge Neo. You should see:
 ```
 [sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
+
+## Unload button
+
+A round floating button labelled **UAM** sits at the bottom-right corner of both the **txt2img** and **img2img** pages. Hovering it shows *Unload All Models*; clicking it unloads every SD model from system RAM and VRAM — the same thing **Settings → Actions → Unload All Models** does.
+
+That saves a trip to the settings page when you just want the memory back. The button only appears on those two pages.
 
 ## Configuration
 

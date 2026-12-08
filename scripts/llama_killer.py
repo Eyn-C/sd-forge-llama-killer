@@ -4,7 +4,10 @@ import time
 import urllib.request
 import urllib.error
 
+import gradio as gr
+
 import modules.scripts as scripts
+from modules import sd_models
 
 try:
     import psutil
@@ -214,7 +217,38 @@ def _child_busy(port):
         return False
 
 
+_unload_calls = [0]
+
+
+def _unload_sd_models():
+    """Unload every SD model, exactly like the Settings > Actions button does."""
+    _unload_calls[0] += 1
+    ok = True
+    try:
+        sd_models.unload_model_weights()
+    except Exception as exc:
+        ok = False
+        print(TAG + " unload failed: %r" % (exc,))
+
+    try:
+        if ok:
+            gr.Info("All models unloaded from RAM and VRAM")
+        else:
+            gr.Warning("Failed to unload models, see console")
+    except Exception:
+        # gr.Info / gr.Warning need the queue; never let a toast break the unload
+        pass
+
+    # The counter makes every click produce a fresh value, so the front-end can
+    # reliably detect "the server has finished" and flip the button back.
+    return gr.update(value="%d:%s" % (_unload_calls[0], "ok" if ok else "err"))
+
+
 class Script(scripts.Script):
+    # Without this an alwayson script gets wrapped in a visible Group, which
+    # would draw an empty bordered box around our floating button.
+    create_group = False
+
     def __init__(self):
         super().__init__()
         print(TAG + " loaded (host=%s, psutil=%s)" % (_host(), "yes" if psutil else "NO"))
@@ -224,6 +258,37 @@ class Script(scripts.Script):
 
     def show(self, is_img2img):
         return scripts.AlwaysVisible
+
+    def ui(self, is_img2img):
+        tab = "img2img" if is_img2img else "txt2img"
+
+        # A real Gradio button, so it inherits the Forge tooltip channel
+        # (webui_tooltip -> element.title, see javascript/hints.js) and needs no
+        # custom tooltip markup of its own.
+        unload = gr.Button(
+            value="UAM",
+            elem_id=tab + "_llama_unload_btn",
+            elem_classes=["llama-unload-btn"],
+            tooltip="Unload All Models",
+        )
+
+        # Completion signal. It stays a real (visible) component so its value is
+        # always written into the DOM; style.css parks it off-screen instead of
+        # using visible=False, which would keep the value out of the page.
+        status = gr.Textbox(
+            value="0:init",
+            elem_id=tab + "_llama_unload_status",
+            interactive=False,
+        )
+
+        unload.click(
+            fn=_unload_sd_models,
+            inputs=None,
+            outputs=[status],
+            show_progress="hidden",
+        )
+
+        return [unload, status]
 
     @staticmethod
     def _wait_clear(window, names):

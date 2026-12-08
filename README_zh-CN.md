@@ -51,6 +51,9 @@ Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已�
 <Forge Neo>/extensions/sd-forge-llama-killer/
 ├── readme.md              （英文主文档）
 ├── README_zh-CN.md        （本文件）
+├── style.css
+├── javascript/
+│   └── llama_unload_button.js
 └── scripts/
     └── llama_killer.py
 ```
@@ -66,6 +69,12 @@ git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
 ```
 [sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
+
+## 卸载按钮
+
+**文生图**和**图生图**页面右下角各有一个圆形的浮动按钮，上面是 **UAM** 三个字母。鼠标悬停会显示“卸载所有模型”，点一下就会把 Forge Neo 当前加载的所有 SD 模型从内存和显存里卸掉——和 **设置 → 其他操作 → 卸载所有模型** 那个按钮效果相同。
+
+想省掉跑去设置页这一步时用它就行。按钮只在这两个页面出现。
 
 ## 配置
 
