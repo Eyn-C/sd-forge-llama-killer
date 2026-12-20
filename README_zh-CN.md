@@ -3,62 +3,52 @@
 
 # SD Forge Llama Killer
 
-每次在 Forge Neo 里点生成之前，自动把 Ollama（包括它自己拉起的 `llama-server.exe` runner）**和**独立运行的 llama.cpp 服务（`llama-server`、Hugging Face LlamaApp）占用的显存和系统内存腾出来，避免互相抢资源。
+在 Forge Neo 每次生成之前，把本地大模型服务占用的显存和系统内存腾出来，避免和生图抢卡。
+
+覆盖三类目标：
+
+- **Ollama**——包括它自己拉起的 `llama-server.exe` runner
+- **llama.cpp**——独立运行的 `llama-server`，以及 LlamaApp 这类路由
+- **Strata / PolyStrata**——较新的本地 MoE 推理引擎
 
 ## 解决什么问题
 
-Ollama 默认把模型在显存里保留 5 分钟（`keep_alive`），即使已经答完。llama.cpp 则会一直驻留模型和 KV 缓存，直到显式卸载或空闲休眠（`--sleep-idle-seconds`）。这时如果在 Forge Neo 里生成图片或视频——尤其是文生视频、图生视频这种同时吃显存和系统内存的操作——几个进程会一起抢卡，表现为 `Moving model(s) has taken ...` 长时间卡顿，甚至 OOM。
+加载中的大模型会一直占着几 GB 显存和内存。这时在 Forge 里生成——尤其是文生视频、图生视频这种同时吃显存和内存的操作——两边就会互抢：`Moving model(s) has taken ...` 长时间卡顿、系统卡死，甚至 OOM。
 
-这个扩展挂在 Forge 的推理入口（`before_process`）上，在 `Loading Model` **之前**完成清理。文生图、图生图、文生视频、图生视频，以及 API 发起的生成都会经过同一个入口。
+扩展挂在 Forge 的推理入口上，在 `Loading Model` **之前**完成清理。文生图、图生图、文生视频、图生视频以及 API 发起的生成都走同一个入口。
 
-## 工作方式 —— Ollama 分支
+## 做了什么
 
-1. 查 `GET /api/ps`；没有已加载模型就直接放行（通常几十毫秒）。
-2. 有模型 → 先发官方卸载请求（`keep_alive: 0`），空闲模型会立即卸载。
-3. 如果模型**正在推理**，卸载请求只会排队、不会立即生效 → 终止 Ollama 的 GPU runner（即 Ollama 为每个模型拉起的 `llama-server.exe` 进程），活跃生成当场中断，显存立刻归还。runner 按进程树定位，不写死进程名或 PID。
-4. 复查 `/api/ps` 确认清空后才放行 Forge；最多两轮，防止聊天客户端自动重试把模型重新拉回来。
+1. 识别当前所有已加载的本地大模型（扫进程树 + 各引擎自己的状态接口，端口不写死）。
+2. **优先让引擎用自己官方的接口卸载模型权重**：显存和内存归还，进程本身不动，下次对话自动重新加载。这一步通常一两秒，且不打断任何东西。
+3. 如果引擎不肯放——多半是这一轮还在生成——则按下面的**强杀策略**决定：放着不动，或者只结束那个持有权重的进程。宿主进程、端口、自动回载一律保留。
+4. 收尾之后才轮到 Forge 加载自己的模型。
 
-只终止 runner，**不结束 `ollama.exe serve` 和托盘程序**：Ollama 服务、11434 端口、`ollama ps` 都保持可用，下次聊天自动重新加载模型（代价是一次冷启动）。
+清理本身永远不会阻断生成：出任何问题都只记日志，然后照常生成。
 
-## 工作方式 —— llama.cpp 分支
+## 强杀策略
 
-**探测方式**：用 psutil 扫进程树，找 `llama.exe` / `llama-server.exe` 服务进程，从命令行解析 `--port`，不写死端口或 PID。Ollama 名下的 runner 会被排除（归 Ollama 分支管）。每个服务进程分为三类：
+设置页 **Llama Killer** 分区里的一项：
+*Local LLM models: kill the process when the official unload cannot free them?*
 
-- **router（路由）**——带 `--models-dir` / `--models-preset` 启动、或没带模型参数（LlamaApp 拉起的就是这种）。它只管理模型、自己不碰 GPU → 始终保留。
-- **instance（模型实例）**——路由的子进程，真正把模型加载进显存 → L2 的击杀目标。
-- **standalone（独立服务）**——没有路由父进程的单模型 `llama-server -m ...` → 加载状态下直接终止（见下）。
+| 选项 | 行为 |
+|---|---|
+| `Ask every time`（默认） | 自动流程永不强杀。要杀就点页面上的 **LLM** 按钮，在浏览器里确认。 |
+| `Always force-kill` | 官方卸载腾不出空间就静默强杀。最快，但会中断正在进行的那轮对话。 |
+| `Never (official unload only)` | 只走官方卸载，卸不掉就放着。 |
 
-**路由模式（LlamaApp）：**
+## 浮动按钮
 
-1. 查路由的 `GET /models`，只把 `loaded` / `loading` 的模型当目标。`sleeping` 视为已释放——llama.cpp 的空闲休眠本来就会卸载模型和 KV 缓存（依据上游文档）——`unloaded` 忽略。
-2. **L1**：对每个目标发 `POST /models/unload` 官方卸载。注意路由在模型忙碌时也会接受请求，所以“接受”不等于“卸载成功”。
-3. 最长复查 12 秒。等待期间用实例的 `GET /slots` 区分**正在推理**（`is_processing`）和**卸载收尾中**：正在推理 → 立即升级 L2；空闲但仍 loaded → 继续等，因为大模型加大 KV 缓存优雅退出实测要 8~10 秒。
-4. **L2**：只终止**实例子进程**（先给 4 秒优雅退出，超时再强杀）。路由和 LlamaApp GUI 保持运行，下次聊天自动重新加载模型。最多两轮，防客户端自动重试。
+**文生图**和**图生图**页面右下角两个圆形按钮：
 
-**独立服务**没有卸载 API：处于 loaded / loading（非 sleeping）时直接终止服务进程本身。服务会停止、需要手动重启——这是腾显存的预期代价。
+- **UAM**——卸载 Forge 自己加载的所有 SD 模型，等同于 **设置 → 其他操作 → 卸载所有模型**。
+- **LLM**——卸载本地大模型。绿色闪一下：显存已释放；红色闪一下：模型还在（多半这轮正在推理），此时弹浏览器确认框，确认后才结束持有权重的进程，取消则什么都不做。
 
-两个分支每次生成都会跑，先 Ollama 后 llama.cpp；互不影响，任何一边没东西可清理也只花几毫秒。
-
-所有回环 HTTP 都绕过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`：设了代理又没有 `NO_PROXY` 时，本机探测会全部超时。
-
-任何一步出错都不阻断生成（fail-open），只在控制台打日志。卸载后不会自动把模型预热回来。
+点一下按钮不会悄悄杀进程：按钮只负责卸载，杀不杀由弹窗决定。
 
 ## 安装
 
-把整个 `sd-forge-llama-killer` 目录放进 Forge Neo 的 `extensions` 下：
-
-```
-<Forge Neo>/extensions/sd-forge-llama-killer/
-├── readme.md              （英文主文档）
-├── README_zh-CN.md        （本文件）
-├── style.css
-├── javascript/
-│   └── llama_unload_button.js
-└── scripts/
-    └── llama_killer.py
-```
-
-也可以直接克隆进 `extensions`：
+把 `sd-forge-llama-killer` 目录放进 Forge Neo 的 `extensions` 下，或者：
 
 ```
 git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
@@ -70,41 +60,21 @@ git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
 [sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
-## 卸载按钮
-
-**文生图**和**图生图**页面右下角各有一个圆形的浮动按钮，上面是 **UAM** 三个字母。鼠标悬停会显示“卸载所有模型”，点一下就会把 Forge Neo 当前加载的所有 SD 模型从内存和显存里卸掉——和 **设置 → 其他操作 → 卸载所有模型** 那个按钮效果相同。
-
-想省掉跑去设置页这一步时用它就行。按钮只在这两个页面出现。
+如果显示 `psutil=NO`，说明进程探测不可用，往 Forge 的 venv 里装一下 `psutil`；官方卸载接口仍然可用。
 
 ## 配置
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `OLLAMA_HOST` | `127.0.0.1:11434` | Ollama 服务地址，可带 `http://` |
-| llama.cpp 服务 | 自动探测 | 端口从进程命令行解析，无需配置 |
-| 禁用 | — | 删除或移走 `extensions/sd-forge-llama-killer` 目录 |
-
-日志前缀 `[sd-forge-llama-killer]`。
-
-Ollama 分支常见几行：
-
-- `no loaded models, proceed (34ms)` —— 没有模型，直接放行
-- `L1 unloaded, proceed` —— 空闲模型，官方卸载成功
-- `L1 failed -> active inference, escalating to L2` + `L2 round 1: terminated(pid=...)` —— 活跃推理，强制中断
-- `WARNING: ollama still resident ... proceed anyway` —— 两轮都没清干净，仍然放行生成
-
-llama.cpp 分支（带 `llama:` 标识）：
-
-- `llama: no loaded models, proceed` —— 没有加载中的模型，直接放行
-- `llama: L1 unload <模型> -> {"success": true}` + `llama: L1 unloaded, proceed` —— 空闲模型经路由官方 API 卸载；中间几秒等待是模型优雅退出，不是卡死
-- `llama: L1 failed (active inference) -> escalating to L2` + `llama: L2 round 1: terminated(pid=...)` / `force-killed(pid=...)` —— 实例正在推理，强制中断
-- `llama: L1 timeout (unload not applied) -> escalating to L2` —— 卸载被接受但超过窗口仍未清空
-- `WARNING: llama.cpp still resident ... proceed anyway` —— 两轮都没清干净，仍然放行生成
+| `OLLAMA_HOST` | `127.0.0.1:11434` | Ollama 地址 |
+| `STRATA_HOSTS` | 自动探测 | Strata / PolyStrata 地址，逗号分隔；只有 Docker 或远程部署时才需要 |
+| llama.cpp 服务 | 自动探测 | 端口从进程命令行解析 |
+| 强杀策略 | `Ask every time` | 见上文 |
 
 ## 注意
 
-- 走到 L2 时，正在进行的 Ollama 或 llama.cpp 对话会被中断，这是腾显存的预期代价。
-- 进程被终止后，若聊天客户端配置了自动重试，可能重新加载模型；扩展会再处理一轮。
+- 被强杀的那一刻，正在生成的对话会中断；除此之外什么都不受影响：服务、端口、下次自动回载都还在。
+- 聊天客户端如果配了自动重试，可能在杀掉之后立刻把模型拉回来；扩展会再处理一轮，然后放弃并放行 Forge。
 
 ## 许可
 

@@ -1,10 +1,10 @@
 /*
- * Floating "Unload All Models" button, shown at the bottom-right corner of the
- * txt2img / img2img pages.
+ * Floating buttons at the bottom-right corner of the txt2img / img2img pages:
+ * UAM (unload all SD models) and USM (unload PolyStrata / Strata models).
  *
- * The button keeps the native Gradio button node, so its tooltip comes from
- * Forge's own channel (webui_tooltip -> element.title). Only position, shape,
- * colour and the flip feedback are overridden here.
+ * Both keep the native Gradio button node, so tooltips come from Forge's own
+ * channel (webui_tooltip -> element.title). Only position, shape, colour and
+ * the flip feedback are overridden here.
  *
  * Note: Gradio puts elem_id and elem_classes on BOTH the outer block div and the
  * inner native <button>. Every visual rule below is therefore prefixed with
@@ -17,7 +17,9 @@
 
 /* Collapse the outer block wrapper: it must not take space or draw a border. */
 #txt2img_llama_unload_btn.block,
-#img2img_llama_unload_btn.block {
+#img2img_llama_unload_btn.block,
+#txt2img_llama_strata_btn.block,
+#img2img_llama_strata_btn.block {
     padding: 0 !important;
     margin: 0 !important;
     border-width: 0 !important;
@@ -25,6 +27,21 @@
     min-height: 0 !important;
     height: 0 !important;
     overflow: visible !important;
+}
+
+/*
+ * The force button is never shown: USM asks in the browser first and clicks it
+ * from script. It must stay in the DOM for that click to reach Gradio, so it is
+ * hidden with CSS instead of visible=False. Both the wrapper and the native
+ * button are covered, so the rule holds whichever node carries the markers.
+ */
+#txt2img_llama_force_btn,
+#txt2img_llama_force_btn.block,
+#img2img_llama_force_btn,
+#img2img_llama_force_btn.block,
+button.llama-force-btn,
+.llama-force-btn button {
+    display: none !important;
 }
 
 button.llama-unload-btn {
@@ -61,6 +78,11 @@ button.llama-unload-btn {
     transition: transform 220ms ease, box-shadow 220ms ease,
         background-color 220ms ease !important;
     will-change: transform;
+}
+
+/* USM sits right above UAM, on the same right edge. */
+button.llama-strata-btn {
+    bottom: 96px !important;
 }
 
 /* Hover: lift and enlarge slightly, so the button reads as interactive. */
