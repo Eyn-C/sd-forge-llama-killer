@@ -1,80 +1,57 @@
 # SD Forge Llama Killer
 
-> An extension for **SD WebUI Forge Neo** — not a plugin for Ollama or llama.cpp, and nothing to configure inside them.
-> 中文说明：[README_zh-CN.md](README_zh-CN.md)
+An extension for **SD WebUI Forge Neo**. Before every generation it unloads the local LLM models (Ollama, llama.cpp, Strata / PolyStrata) that are still holding VRAM and system RAM, so they stop fighting with Forge for the GPU.
 
-Frees the VRAM and system RAM held by local LLM servers **before** every Forge Neo generation, so they never fight over the GPU.
+You don't configure anything in Ollama or llama.cpp. Just install it and generate.
 
-Covers:
-
-- **Ollama** — including the `llama-server.exe` runners it spawns
-- **llama.cpp** — standalone `llama-server`, and routers such as LlamaApp
-- **Strata / PolyStrata** — the newer local MoE engines
-
-## Why
-
-A resident LLM keeps several GB of VRAM and RAM. Start a generation in Forge while it is still loaded — text-to-video and image-to-video especially, they are hungry for both — and the two compete: long `Moving model(s) has taken ...` stalls, system lag, or an outright OOM.
-
-The extension hooks Forge's inference entry point, so cleanup finishes **before** `Loading Model`. txt2img, img2img, txt2video, img2video and API-driven generations all pass through the same hook.
-
-## What it does
-
-1. Detects every loaded local LLM model (process tree + each engine's own status API, no hardcoded ports).
-2. **Asks each engine to unload through its own official API first.** The weights leave VRAM/RAM, the process stays alive, and the next chat reloads them. This costs a second and interrupts nothing.
-3. If an engine will not release — usually because a turn is still generating — the model is either left alone or the one process holding the weights is ended, depending on the **kill policy** below. The host process, its port and the automatic reload always survive.
-4. Then, and only then, Forge loads its own model.
-
-Cleanup never blocks a generation: any failure is logged and forgiven.
-
-## Kill policy
-
-One setting, under **Settings → Llama Killer**:
-*Local LLM models: kill the process when the official unload cannot free them?*
-
-| Option | Behaviour |
-|---|---|
-| `Ask every time` (default) | Never kills on its own. Use the **LLM** button on the page and confirm in the browser. |
-| `Always force-kill` | Kills silently as soon as the official unload cannot free the models. Fastest, but a chat in flight is cut off. |
-| `Never (official unload only)` | Official unload only. A model that stays loaded is left alone. |
-
-## Floating buttons
-
-Two round buttons at the bottom-right corner of **txt2img** and **img2img**:
-
-- **UAM** — unload all SD models from RAM and VRAM, same as **Settings → Actions → Unload All Models**.
-- **LLM** — unload the local LLM models. Green flash: the VRAM is free. Red flash: a model is still there (a turn is running), and you get a browser confirm — only if you accept does the process holding the weights end. Cancelling does nothing.
-
-Nothing is ever killed silently by a click: the button unloads, the confirm decides.
+中文说明：[README_zh-CN.md](README_zh-CN.md)
 
 ## Install
 
-Drop the `sd-forge-llama-killer` directory into Forge Neo's `extensions` folder, or:
+Put the `sd-forge-llama-killer` folder into Forge Neo's `extensions` directory, or:
 
 ```
 git clone https://github.com/Eyn-C/sd-forge-llama-killer.git
 ```
 
-Restart Forge Neo. You should see:
+Restart Forge Neo. Done. If the console shows
 
 ```
 [sd-forge-llama-killer] loaded (host=http://127.0.0.1:11434, psutil=yes)
 ```
 
-`psutil=NO` means the process detection is unavailable — install it into Forge's venv. The official unload APIs still work.
+it is working. `psutil=NO` means process detection is off — `pip install psutil` into Forge's venv to get it back.
 
-## Configuration
+## Use
 
-| Item | Default | Note |
-|---|---|---|
-| `OLLAMA_HOST` | `127.0.0.1:11434` | Ollama base URL |
-| `STRATA_HOSTS` | auto-detected | Strata / PolyStrata base URLs, comma separated; only needed for Docker or a remote host |
-| llama.cpp servers | auto-detected | ports come from the process command lines |
-| Kill policy | `Ask every time` | see above |
+**Nothing to do.** Every txt2img / img2img / txt2video / img2video generation cleans up first, then loads Forge's model. Cleanup takes a second or two at most.
 
-## Notes
+By default it asks each LLM service to unload through its own official API: the memory comes back, the service keeps running, and your next chat reloads the model. If a service is busy generating it will not let go, and then the setting below decides what happens.
 
-- A chat that is generating when a kill happens is interrupted. Nothing else is: the service, its port and the next auto-reload stay.
-- A chat client with auto-retry may reload the model right after a kill; the extension handles one more round, then gives up and lets Forge proceed.
+## Settings
+
+**Settings → Llama Killer → Local LLM models: kill the process when the official unload cannot free them?**
+
+| Option | Use it when |
+|---|---|
+| `Ask every time` (default) | You want to decide case by case. Nothing is killed automatically; the **LLM** button asks you. |
+| `Always force-kill` | You always want the VRAM, no questions asked. A running chat will be cut off. |
+| `Never (official unload only)` | You never want a process killed, even if it means Forge waits or fails. |
+
+## Buttons
+
+Two round buttons at the bottom-right of **txt2img** and **img2img**:
+
+- **UAM** — unload all SD models, same as *Settings → Actions → Unload All Models*.
+- **LLM** — unload the local LLM models right now. Green flash: memory is free. Red flash: a model is still busy; a browser dialog asks whether to kill it. Cancel and nothing happens.
+
+## FAQ
+
+**The model is still loaded after a generation started.** It was busy generating, and your setting is `Ask every time` or `Never`. Click **LLM**, confirm, and it goes.
+
+**My chat got interrupted.** A kill happened — either you confirmed it or the setting is `Always force-kill`. The service is still running; just send the message again.
+
+**Nothing happens at all.** Check the console for `loaded (... psutil=yes)`. Without `psutil` only the API-based unload works, not process detection.
 
 ## License
 
