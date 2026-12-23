@@ -2,7 +2,7 @@
 
 **SD WebUI Forge Neo** 的扩展。每次生成之前，把还在占显存和内存的本地大模型（Ollama、llama.cpp、Strata / PolyStrata）先卸掉，避免它们和 Forge 抢卡。
 
-Ollama 和 llama.cpp 那边都不用配置，装上就能用。
+Ollama、llama.cpp、Strata 等 LLM 侧无相应配置，此为 SD Forge 单方面操作。
 
 English: [readme.md](readme.md)
 
