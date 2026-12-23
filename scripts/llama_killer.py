@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -7,6 +8,7 @@ import urllib.error
 import gradio as gr
 
 import modules.scripts as scripts
+import modules.script_callbacks as script_callbacks
 from modules import sd_models, shared
 
 try:
@@ -25,6 +27,65 @@ ROUNDS = 2
 
 # Loopback must never go through HTTP(S)_PROXY / ALL_PROXY.
 _OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+# ---------------- run state (what the page animates) ----------------
+#
+# A button click answers through the hidden status field. A generation cannot:
+# the script's own component outputs only reach the page when the request ends,
+# minutes later. So the guards publish what they are doing here, and the page
+# reads it over HTTP while the generation runs (javascript/llama_unload_button.js).
+#
+#   phase "idle"    nothing running
+#   phase "probe"   a generation started, looking for loaded models
+#   phase "unload"  models found, the guards are freeing them
+#   phase "done"    finished; `ok` says whether anything stayed resident
+#
+# `id` only grows, so the page can tell the run it just started from the last one.
+# `count` is how many models this run had to free (names stay on the console: the
+# route carries no auth of its own, so it publishes nothing worth hiding).
+
+STATE_PATH = "/llama-killer/state"
+
+_run = {"id": 0, "tab": "", "phase": "idle", "models": [], "ok": None}
+_run_lock = threading.Lock()
+
+
+def _run_begin(tab):
+    with _run_lock:
+        _run.update(id=_run["id"] + 1, tab=tab, phase="probe",
+                    models=[], ok=None)
+
+
+def _run_models(names):
+    """Models this run has to unload; the first one makes it an unload."""
+    names = [str(n) for n in names if n]
+    if not names:
+        return
+    with _run_lock:
+        _run["models"].extend(names)
+        _run["phase"] = "unload"
+
+
+def _run_end(ok):
+    with _run_lock:
+        _run["phase"] = "done"
+        _run["ok"] = bool(ok)
+
+
+def _run_state():
+    with _run_lock:
+        return {"id": _run["id"], "tab": _run["tab"], "phase": _run["phase"],
+                "count": len(_run["models"]), "ok": _run["ok"]}
+
+
+def _tab_of(p):
+    """The page this generation came from, so only its own LLM button animates."""
+    try:
+        from modules.processing import StableDiffusionProcessingImg2Img
+        return "img2img" if isinstance(p, StableDiffusionProcessingImg2Img) else "txt2img"
+    except Exception:
+        return ""
 
 
 def _host():
@@ -518,7 +579,19 @@ def _strata_ui(force):
     return gr.update(value="%d:err" % n)
 
 
+def _app_started(demo, app):
+    """Publish the run state; the page polls it while a generation runs. Read
+    only, one small JSON object, no query and no side effect."""
+    try:
+        @app.get(STATE_PATH)
+        def _state_route():
+            return _run_state()
+    except Exception as exc:
+        print(TAG + " could not publish %s: %r" % (STATE_PATH, exc))
+
+
 _register_settings()
+script_callbacks.on_app_started(_app_started)
 
 
 class Script(scripts.Script):
@@ -618,17 +691,18 @@ class Script(scripts.Script):
         try:
             models = _ps()
         except urllib.error.URLError:
-            return
+            return True
         except Exception as e:
             print(TAG + " /api/ps failed (non-fatal): %r" % (e,))
-            return
+            return True
 
         if not models:
             print(TAG + " no loaded models, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-            return
+            return True
 
         names = [str(m.get("name") or m.get("model") or "") for m in models]
         names = [n for n in names if n]
+        _run_models(names)
         total = sum(int(m.get("size") or 0) for m in models)
         vram = sum(int(m.get("size_vram") or 0) for m in models)
         print(TAG + " found %d: %s | %.2fGiB total / %.2fGiB VRAM -> L1" % (
@@ -648,7 +722,7 @@ class Script(scripts.Script):
 
         if self._wait_clear(L1_QUIET, names):
             print(TAG + " L1 unloaded, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-            return
+            return True
 
         print(TAG + " L1 failed -> active inference, escalating to L2")
 
@@ -661,17 +735,18 @@ class Script(scripts.Script):
                 print(TAG + " L2 round %d: no runner matched (psutil=%s)" % (rnd, "yes" if psutil else "NO"))
             if self._wait_clear(CONFIRM, names):
                 print(TAG + " all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                return
+                return True
             print(TAG + " L2 round %d: still loaded (client may have retried)" % rnd)
 
         print(TAG + " WARNING: ollama still resident after %d rounds, proceed anyway (fail-open, %.0fms)" % (
             ROUNDS, (time.monotonic() - t0) * 1000))
+        return False
 
     def _llama_guard(self):
         t0 = time.monotonic()
         procs = _llama_procs()
         if not procs:
-            return
+            return True
         routers = [s for s in procs if s["kind"] == "router"]
         stands = [s for s in procs if s["kind"] == "standalone"]
 
@@ -691,10 +766,11 @@ class Script(scripts.Script):
 
         if not targets:
             print(TAG + " llama: no loaded models, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-            return
+            return True
 
         desc = ", ".join(mid or ("standalone:" + port) for _, mid, port in targets)
         print(TAG + " llama: found %d: %s -> L1" % (len(targets), desc))
+        _run_models([mid or ("standalone:" + port) for _, mid, port in targets])
 
         # L1: router official unload. Standalone servers have no unload API -> L2 only.
         budget_end = time.monotonic() + L1_BUDGET
@@ -732,7 +808,7 @@ class Script(scripts.Script):
             remaining = _left()
             if not remaining:
                 print(TAG + " llama: L1 unloaded, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                return
+                return True
             if any(_child_busy(port) for _, _, port in remaining if port):
                 active = True
                 break
@@ -745,7 +821,7 @@ class Script(scripts.Script):
             remaining = _left() or remaining
             if not remaining:
                 print(TAG + " llama: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                return
+                return True
             procs = _llama_procs()
             by_port = {s["port"]: s for s in procs if s["kind"] in ("instance", "standalone")}
             results = []
@@ -761,25 +837,28 @@ class Script(scripts.Script):
                 remaining = _left()
                 if not remaining:
                     print(TAG + " llama: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                    return
+                    return True
                 time.sleep(0.2)
             print(TAG + " llama: L2 round %d: still loaded (client may have retried)" % rnd)
 
         print(TAG + " WARNING: llama.cpp still resident after %d rounds, proceed anyway (fail-open, %.0fms)" % (
             ROUNDS, (time.monotonic() - t0) * 1000))
+        return False
 
     def _strata_guard(self):
         """Unload the weights and keep every process. L2 only runs when the
-        setting says so; the browser-confirmed USM button has its own path."""
+        setting says so; the browser-confirmed USM button has its own path.
+        True means nothing is known to be left resident."""
         t0 = time.monotonic()
         try:
             targets, servers, engines = _strata_scan()
             if not targets:
                 print(TAG + " strata: no loaded models, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                return
+                return True
 
             print(TAG + " strata: found %d: %s -> L1" % (
                 len(targets), ", ".join("%s@%s" % (m, p) for _, p, m in targets)))
+            _run_models([m for _, _, m in targets])
 
             busy = set()
             for rnd in range(1, ROUNDS + 1):
@@ -804,14 +883,14 @@ class Script(scripts.Script):
             left = [t for t in targets if _strata_resident(t[0], t[1], servers, engines)]
             if not left:
                 print(TAG + " strata: unloaded, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                return
+                return True
 
             mode = _strata_l2_mode()
             names = ", ".join(m for _, _, m in left)
             if mode != L2_ALWAYS:
                 print(TAG + " strata: %d still loaded (%s); kill policy = %s, left running (%.0fms)" % (
                     len(left), names, _l2_short(mode), (time.monotonic() - t0) * 1000))
-                return
+                return False
 
             # L2: the weights only leave when the engine holding them goes, so an
             # engine the host will not unload (a running turn) is ended. The host,
@@ -820,7 +899,7 @@ class Script(scripts.Script):
             for rnd in range(1, ROUNDS + 1):
                 if not left:
                     print(TAG + " strata: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                    return
+                    return True
                 servers, engines = _strata_procs()
                 print(TAG + " strata: L2 round %d: %s" % (rnd, ", ".join(_strata_kill(left, servers, engines))))
                 end = time.monotonic() + CONFIRM
@@ -828,17 +907,29 @@ class Script(scripts.Script):
                     left = [t for t in left if _strata_resident(t[0], t[1], servers, engines)]
                     if not left:
                         print(TAG + " strata: all models gone, proceed (%.0fms)" % ((time.monotonic() - t0) * 1000))
-                        return
+                        return True
                     time.sleep(0.2)
                 print(TAG + " strata: L2 round %d: still loaded (client may have retried)" % rnd)
 
             print(TAG + " WARNING: strata still resident after %d rounds, proceed anyway (fail-open, %.0fms)" % (
                 ROUNDS, (time.monotonic() - t0) * 1000))
+            return False
         except Exception as e:
             # a probe must never be the reason a generation fails
             print(TAG + " strata: skipped (non-fatal): %r" % (e,))
+            return True
 
     def before_process(self, p, *args):
-        self._ollama_guard()
-        self._llama_guard()
-        self._strata_guard()
+        # The page follows this run through _run_state(); `ok` is what turns the
+        # LLM button green or red once it is over. A guard that raises keeps its
+        # old behaviour (the exception still reaches the caller), but the run is
+        # closed either way so the button never spins forever - and it closes as
+        # not-ok, red, the same answer a click gets when it ends in ":err".
+        ok = False
+        _run_begin(_tab_of(p))
+        try:
+            ok = self._ollama_guard()
+            ok = self._llama_guard() and ok
+            ok = self._strata_guard() and ok
+        finally:
+            _run_end(ok)
