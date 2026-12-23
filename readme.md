@@ -2,7 +2,7 @@
 
 An extension for **SD WebUI Forge Neo**. Before every generation it unloads the local LLM models (Ollama, llama.cpp, Strata / PolyStrata) that are still holding VRAM and system RAM, so they stop fighting with Forge for the GPU.
 
-You don't configure anything in Ollama or llama.cpp. Just install it and generate.
+No corresponding configuration is required on LLMs (e.g., Ollama, llama.cpp, Strata); this is a unilateral operation performed by SD Forge.
 
 中文说明：[README_zh-CN.md](README_zh-CN.md)
 
