@@ -601,7 +601,8 @@ class Script(scripts.Script):
 
     def __init__(self):
         super().__init__()
-        print(TAG + " loaded (host=%s, psutil=%s)" % (_host(), "yes" if psutil else "NO"))
+        print(TAG + " loaded (host=%s, psutil=%s)" % (
+            _host(), psutil.__version__ if psutil else "NO, L2 force-kill off - see install.py"))
 
     def title(self):
         return "SD Forge Llama Killer"
